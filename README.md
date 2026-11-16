@@ -1,28 +1,74 @@
-# gwsadmin
+<p align="center">
+  <img src="assets/logo.svg" width="112" alt="gwsadmin logo">
+</p>
 
-A command-line tool to offboard Google Workspace users. It moves a departing user's mail,
-Drive files, shared drive memberships and calendars to another user, and reports everything
-else an administrator has to decide on (groups, forwarding, filters, licenses).
+<h1 align="center">gwsadmin</h1>
+
+<p align="center">
+  Offboard Google Workspace users from the command line.<br>
+  One binary, self-provisioned, talks only to Google.
+</p>
+
+<p align="center">
+  <a href="https://github.com/ernestova/gwsadmin/actions/workflows/ci.yml"><img src="https://github.com/ernestova/gwsadmin/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ernestova/gwsadmin/releases/latest"><img src="https://img.shields.io/github/v/release/ernestova/gwsadmin" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-informational" alt="Linux, macOS and Windows">
+</p>
+
+<p align="center">
+  <img src="assets/demo.svg" alt="gwsadmin offboard --plan: scope checks, inventory and Drive preview">
+</p>
+
+<p align="center"><sub>
+  Real output of <code>gwsadmin offboard</code> in its default read-only mode, run against the
+  simulated Google APIs used by the test suite (example accounts). Reproduce it with
+  <code>GWSADMIN_DEMO=1 go test -run TestDemo -v</code>.
+</sub></p>
+
+`gwsadmin` moves a departing user's mail, Drive files, shared drive memberships and calendars
+to another user, and reports everything else an administrator has to decide on: groups,
+forwarding, filters and licenses.
 
 - **One binary, no dependencies.** Written in Go with the standard library only. It runs on
-  macOS, Linux and Windows.
+  Linux, macOS and Windows.
 - **Self-provisioned.** `gwsadmin setup` creates the Google Cloud project, enables the APIs
   and creates the service account with your own Google Cloud session.
 - **Talks only to Google.** Every API call goes to `*.googleapis.com`. No third-party OAuth
   client, URL shortener or download is involved. (Installing the gcloud CLI with
   `doctor --install` uses your system's package manager, which contacts its own servers.)
+- **Safe by default.** Without `--execute` it only reads and writes a plan. It never deletes
+  or suspends an account.
 - **Not tied to one organization.** Nothing about a domain, project or account is built in.
 
-## Build
+## Install
+
+Download the archive for your system from the
+[latest release](https://github.com/ernestova/gwsadmin/releases/latest), extract it and put
+`gwsadmin` somewhere on your `PATH`:
+
+| System | Archive |
+|---|---|
+| Linux | `gwsadmin_<version>_linux_amd64.tar.gz` or `_linux_arm64.tar.gz` |
+| macOS | `gwsadmin_<version>_macos_arm64.tar.gz` (Apple silicon) or `_macos_amd64.tar.gz` (Intel) |
+| Windows | `gwsadmin_<version>_windows_amd64.zip` or `_windows_arm64.zip` |
 
 ```sh
-go build -o gwsadmin .                                        # this machine
-GOOS=windows GOARCH=amd64 go build -o gwsadmin.exe .          # Windows
-GOOS=linux   GOARCH=amd64 go build -o gwsadmin-linux-amd64 .  # Linux
-GOOS=darwin  GOARCH=arm64 go build -o gwsadmin-darwin-arm64 . # macOS (Apple silicon)
+# Linux or macOS
+tar -xzf gwsadmin_*.tar.gz
+sudo mv gwsadmin /usr/local/bin/
+gwsadmin --help
 ```
 
-Go 1.22 or newer is the only build requirement.
+The binaries are not code-signed. macOS may block the first run of a downloaded binary;
+clear the quarantine flag with `xattr -d com.apple.quarantine gwsadmin`. On Windows,
+SmartScreen may ask for confirmation. `checksums.txt` in each release lists the SHA-256 of
+every archive.
+
+With Go 1.22 or newer you can also build it yourself:
+
+```sh
+go install github.com/ernestova/gwsadmin@latest    # or, from a clone: go build -o gwsadmin .
+```
 
 ## Quick start
 
@@ -191,14 +237,26 @@ Verified:
   Drive resume, keyless mode, optional scopes, groups, forwarding, the settings and license
   reports, alias, unknown-user and cross-account rejection, and the per-system gcloud install plan.
 - `gwsadmin doctor` before provisioning, against real Google, on macOS.
-- The code compiles and passes `go vet` for macOS, Linux and Windows (amd64 and arm64).
+- The code compiles and passes `go vet` for macOS, Linux and Windows (amd64 and arm64). The
+  CI badge above shows whether the tests currently pass on all three.
 
-**Not verified: no offboarding has run against real Google, and the binary has never been
-executed on Windows or Linux.** In particular: `setup`, `calendars.transferOwnership` while
+**Not verified: no offboarding has run against real Google yet, and nobody has run the binary
+by hand on Windows or Linux (CI runs the test suite there).** In particular: `setup`, `calendars.transferOwnership` while
 impersonating the administrator, moving files with `addParents` alone, `--forward` between
 two users of the same account, the Licensing listing, and `doctor --install` on any system.
 Start with `doctor`, `setup` and a `--plan` on two test accounts, and make the first
 `--execute` on test accounts too.
 
-`offboard.sh` is the original script this tool replaces. It depends on GAM and GYB and is
-kept only for reference.
+## Development
+
+```sh
+go test ./...                 # runs against a simulated Google, needs no credentials
+scripts/release.sh 0.0.0      # cross-compiles every archive into ./dist
+```
+
+Every push runs the tests on Linux, macOS and Windows. Pushing a tag publishes a release
+with the six archives and their checksums:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
