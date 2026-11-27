@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -67,13 +69,18 @@ type fakeGoogle struct {
 	groupConflict     bool
 	signJwtDenied     int // signJwt calls to refuse first, like a grant that has not applied yet
 	groupsForbidden   bool
-	aliasConflicts    int              // alias POSTs answered 409 first, like an address not released yet
-	deleteFails       bool             // refuse to delete users
-	aliases           []string         // "<user> <alias>" added
-	transfers         []map[string]any // bodies of the data transfers requested
-	transferPolls     int              // GETs answered "inProgress" before "completed"
-	transferStatus    string           // final status; default "completed"
-	transferInsert5xx bool             // answer the insert with a retryable error
+	uploads           map[string][]byte // resumable upload sessions: content received so far
+	uploadMeta        []map[string]any  // metadata of each upload session opened
+	uploadFlaky       int               // chunk PUTs to answer 503 after keeping half of the chunk
+	archiveFile       string            // ID of the mail backup already in Drive, if any
+	targetDriveRole   string            // role the target already has on the shared drive SD1, if any
+	aliasConflicts    int               // alias POSTs answered 409 first, like an address not released yet
+	deleteFails       bool              // refuse to delete users
+	aliases           []string          // "<user> <alias>" added
+	transfers         []map[string]any  // bodies of the data transfers requested
+	transferPolls     int               // GETs answered "inProgress" before "completed"
+	transferStatus    string            // final status; default "completed"
+	transferInsert5xx bool              // answer the insert with a retryable error
 	deniedPerms       map[string]bool
 }
 
@@ -116,6 +123,40 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if p == "/oauth2.googleapis.com/tokeninfo" {
 		writeJSON(w, 200, map[string]string{"email": "gcp-admin@example.com"})
+		return
+	}
+	if strings.HasPrefix(p, "/www.googleapis.com/upload/drive/v3/session/") {
+		id := strings.TrimPrefix(p, "/www.googleapis.com/upload/drive/v3/session/")
+		have := f.uploads[id]
+		var from, to, total int64
+		rng := r.Header.Get("Content-Range")
+		if _, err := fmt.Sscanf(rng, "bytes %d-%d/%d", &from, &to, &total); err == nil {
+			data, _ := io.ReadAll(r.Body)
+			if from != int64(len(have)) || int64(len(data)) != to-from+1 {
+				apiErr(w, 400, "badRequest", "chunk out of order: "+rng)
+				return
+			}
+			if f.uploadFlaky > 0 {
+				f.uploadFlaky--
+				f.uploads[id] = append(have, data[:len(data)/2]...)
+				apiErr(w, 503, "backendError", "try again")
+				return
+			}
+			have = append(have, data...)
+			f.uploads[id] = have
+		} else if _, err := fmt.Sscanf(rng, "bytes */%d", &total); err != nil {
+			apiErr(w, 400, "badRequest", "bad Content-Range: "+rng)
+			return
+		}
+		if int64(len(have)) == total {
+			f.archiveFile = "Z" + id
+			writeJSON(w, 200, map[string]string{"id": f.archiveFile})
+			return
+		}
+		if len(have) > 0 {
+			w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(have)-1))
+		}
+		w.WriteHeader(308)
 		return
 	}
 	actor := strings.TrimPrefix(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), "tok:")
@@ -345,14 +386,46 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.imports = append(f.imports, imp)
 		writeJSON(w, 200, map[string]string{"id": fmt.Sprintf("new%d", len(f.imports))})
 
+	// ---- Drive uploads (resumable) ----
+	case strings.HasPrefix(p, "/www.googleapis.com/upload/drive/v3/files") && q.Get("uploadType") == "resumable":
+		if f.uploads == nil {
+			f.uploads = map[string][]byte{}
+		}
+		id := fmt.Sprintf("S%d", len(f.uploadMeta)+1)
+		f.uploads[id] = []byte{}
+		body["_method"], body["_path"], body["_actor"] = r.Method, p, actor
+		f.uploadMeta = append(f.uploadMeta, body)
+		w.Header().Set("Location", "http://"+r.Host+"/www.googleapis.com/upload/drive/v3/session/"+id)
+		w.WriteHeader(200)
+	case p == "/www.googleapis.com/drive/v3/files" && r.Method == "GET" && strings.Contains(q.Get("q"), "gwsadminMailBackup"):
+		files := []map[string]string{}
+		if f.archiveFile != "" {
+			files = append(files, map[string]string{"id": f.archiveFile})
+		}
+		writeJSON(w, 200, map[string]any{"files": files})
+
 	// ---- Drive ----
 	case p == "/www.googleapis.com/drive/v3/drives":
 		writeJSON(w, 200, map[string]any{"drives": []map[string]string{{"id": "SD1", "name": "Finance", "createdTime": "2024-01-01T00:00:00Z"}}})
 	case p == "/www.googleapis.com/drive/v3/files/SD1/permissions" && r.Method == "GET":
-		writeJSON(w, 200, map[string]any{"permissions": []map[string]string{
+		perms := []map[string]string{
 			{"id": "pA", "type": "user", "role": "organizer", "emailAddress": "Ana@example.com"},
 			{"id": "pG", "type": "group", "role": "reader", "emailAddress": "everyone@example.com"},
-		}})
+		}
+		if f.targetDriveRole != "" {
+			perms = append(perms, map[string]string{"id": "pL", "type": "user", "role": f.targetDriveRole, "emailAddress": tTarget})
+		}
+		writeJSON(w, 200, map[string]any{"permissions": perms})
+	case strings.HasPrefix(p, "/www.googleapis.com/drive/v3/files/SD1/permissions/") && (r.Method == "DELETE" || r.Method == "PATCH"):
+		if actor != tAdmin || q.Get("useDomainAdminAccess") != "true" {
+			apiErr(w, 403, "forbidden", "not an admin")
+			return
+		}
+		writeJSON(w, 200, map[string]string{"id": "x"})
+	case strings.HasPrefix(p, "/www.googleapis.com/calendar/v3/calendars/primary/events/") && r.Method == "DELETE":
+		w.WriteHeader(204)
+	case p == "/admin.googleapis.com/admin/directory/v1/groups/G1/members/"+tTarget && r.Method == "PATCH":
+		writeJSON(w, 200, map[string]string{"role": "OWNER"})
 	case p == "/www.googleapis.com/drive/v3/about":
 		id := map[string]string{tSource: "pA", tTarget: "pL"}[actor]
 		writeJSON(w, 200, map[string]any{"user": map[string]string{"permissionId": id}, "storageQuota": map[string]string{"usageInDrive": "10"}})
@@ -1508,5 +1581,161 @@ func TestSourceAccountAtTheEnd(t *testing.T) {
 	err := runOffboard(ctx, c, cfg, offboardOpts{Source: tAdmin, Target: tTarget, Mode: "execute", Yes: true, Account: "delete", Dir: t.TempDir()})
 	if err == nil || !strings.Contains(err.Error(), "administrator") {
 		t.Errorf("deleting the administrator: %v", err)
+	}
+}
+
+func TestHandOverExtras(t *testing.T) {
+	ctx := context.Background()
+	exec := func(c *Client, cfg *Config, o offboardOpts) (string, error) {
+		o.Source, o.Target, o.Mode, o.DriveTransfer, o.Yes = tSource, tTarget, "execute", "native", true
+		o.Dir = t.TempDir()
+		return filepath.Join(o.Dir, "reports"), runOffboard(ctx, c, cfg, o)
+	}
+	const sd = "www.googleapis.com/drive/v3/files/SD1/permissions"
+
+	// The target is not in the shared drive: it gets the source's role, then the source leaves.
+	f, c, cfg := newFake(t)
+	rep, err := exec(c, cfg, offboardOpts{LeaveDrives: true, OwnEvents: true, OwnedGroups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		tAdmin + " POST " + sd + "?",
+		tAdmin + " DELETE " + sd + "/pA?",
+		tSource + " DELETE www.googleapis.com/calendar/v3/calendars/primary/events/ev1?sendUpdates=none",
+		tAdmin + " POST admin.googleapis.com/admin/directory/v1/groups/G1/members",
+	} {
+		if !f.has(want) {
+			t.Errorf("missing %q in %v", want, f.mutations)
+		}
+	}
+	if rows := readCSV(t, filepath.Join(rep, "shared-drives-result.csv")); len(rows) != 2 || rows[1][4] != "ok; source removed" {
+		t.Errorf("shared-drives-result.csv: %v", rows)
+	}
+	if rows := readCSV(t, filepath.Join(rep, "events-result.csv")); len(rows) != 2 || rows[1][3] != "deleted" {
+		t.Errorf("events-result.csv: %v", rows)
+	}
+	if rows := readCSV(t, filepath.Join(rep, "owned-groups-result.csv")); len(rows) != 2 || rows[1][4] != "added as owner" {
+		t.Errorf("owned-groups-result.csv: %v", rows)
+	}
+
+	// The target is already an organizer: its role is not asked for again, and the
+	// source is removed. Already a member of the group: promoted to owner.
+	f, c, cfg = newFake(t)
+	f.targetDriveRole, f.groupConflict = "organizer", true
+	rep, err = exec(c, cfg, offboardOpts{LeaveDrives: true, OwnedGroups: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.has(tAdmin+" POST "+sd) || f.has(" PATCH "+sd) || !f.has(tAdmin+" DELETE "+sd+"/pA?") {
+		t.Errorf("target already an organizer: %v", f.mutations)
+	}
+	if !f.has(tAdmin + " PATCH admin.googleapis.com/admin/directory/v1/groups/G1/members/" + tTarget) {
+		t.Errorf("the member was not promoted: %v", f.mutations)
+	}
+	if rows := readCSV(t, filepath.Join(rep, "owned-groups-result.csv")); rows[1][4] != "promoted to owner" {
+		t.Errorf("owned-groups-result.csv: %v", rows)
+	}
+
+	// The target is only a reader and the source the only organizer: the drive must not
+	// be left without one.
+	f, c, cfg = newFake(t)
+	f.targetDriveRole = "reader"
+	if _, err := exec(c, cfg, offboardOpts{LeaveDrives: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.has(tAdmin+" PATCH "+sd+"/pL?") || !f.has(tAdmin+" DELETE "+sd+"/pA?") {
+		t.Errorf("sole organizer: %v", f.mutations)
+	}
+
+	// Without the options a member target is left alone, nobody is removed and no event is deleted.
+	f, c, cfg = newFake(t)
+	f.targetDriveRole = "reader"
+	if _, err := exec(c, cfg, offboardOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.has(sd) || f.has("/events/") {
+		t.Errorf("default run: %v", f.mutations)
+	}
+
+	// --mail backup keeps the mail on disk and puts nothing in the target's mailbox.
+	f, c, cfg = newFake(t)
+	if _, err := exec(c, cfg, offboardOpts{Mail: "backup"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.imports) != 0 || f.has("gmail.googleapis.com") {
+		t.Errorf("mail was restored: %d imports, %v", len(f.imports), f.mutations)
+	}
+
+	for _, o := range []offboardOpts{{Mode: "plan", OwnEvents: true}, {Mode: "plan", LeaveDrives: true}, {Mode: "delta", OwnedGroups: true}, {Mode: "execute", Mail: "bogus"}} {
+		o.Source, o.Target = tSource, tTarget
+		if err := validateOffboard(&o); err == nil {
+			t.Errorf("accepted: %+v", o)
+		}
+	}
+}
+
+func TestMailBackupToDrive(t *testing.T) {
+	ctx := context.Background()
+	oldChunk := uploadChunk
+	uploadChunk = 256 << 10
+	t.Cleanup(func() { uploadChunk = oldChunk })
+
+	f, c, cfg := newFake(t)
+	f.uploadFlaky = 1
+	dir := t.TempDir()
+	// A message large enough to need several chunks, with content that does not compress.
+	noise := make([]byte, 700<<10)
+	_, _ = rand.Read(noise)
+	f.msgs = append(f.msgs, fakeMsg{"m9", []string{"INBOX"}, "Subject: big\r\n\r\n" + base64.StdEncoding.EncodeToString(noise)})
+	o := offboardOpts{Source: tSource, Target: tTarget, Mode: "execute", DriveTransfer: "native", Mail: "drive", Yes: true, Dir: dir}
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing went into the mailbox; one zip went to the target's Drive, whole, despite
+	// the chunk that failed half way.
+	if len(f.imports) != 0 {
+		t.Errorf("%d messages restored with --mail drive", len(f.imports))
+	}
+	if len(f.uploadMeta) != 1 || f.uploadMeta[0]["_actor"] != tTarget || f.uploadMeta[0]["_method"] != "POST" ||
+		f.uploadMeta[0]["name"] != "Mail backup - "+tSource+".zip" {
+		t.Fatalf("upload sessions: %v", f.uploadMeta)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(f.uploads["S1"]), int64(len(f.uploads["S1"])))
+	if err != nil {
+		t.Fatalf("the uploaded file is not a zip: %v", err)
+	}
+	names := map[string]bool{}
+	eml := 0
+	for _, zf := range zr.File {
+		names[zf.Name] = true
+		if strings.HasSuffix(zf.Name, ".eml") {
+			eml++
+		}
+	}
+	if !names["backup.json"] || !names["index.jsonl"] || eml != 3 || names["drive-upload.json"] {
+		t.Errorf("zip contents: %v", names)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "mail-backup.zip")); err == nil {
+		t.Error("the temporary zip was left behind")
+	}
+
+	// Nothing new: nothing is uploaded again.
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.uploadMeta) != 1 {
+		t.Errorf("uploaded again without changes: %d sessions", len(f.uploadMeta))
+	}
+
+	// New mail: the same Drive file gets the new content.
+	f.mu.Lock()
+	f.msgs = append(f.msgs, fakeMsg{"m10", []string{"INBOX"}, "Subject: late\r\n\r\nhi\r\n"})
+	f.mu.Unlock()
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.uploadMeta) != 2 || f.uploadMeta[1]["_method"] != "PATCH" || !strings.HasSuffix(fmt.Sprint(f.uploadMeta[1]["_path"]), "/files/ZS1") {
+		t.Errorf("second upload: %v", f.uploadMeta)
 	}
 }

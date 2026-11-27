@@ -129,6 +129,36 @@ func (k *Calendar) FutureEvents(ctx context.Context, user string) ([][]string, e
 	return rows, nil
 }
 
+var eventsResultHeader = []string{"id", "summary", "start", "status"}
+
+// DeleteOwnEvents deletes the future events of the primary calendar that the user
+// organizes (rows from FutureEvents). Deleting as the organizer removes the event, the
+// whole series when it repeats, from every guest's calendar; no email is sent. Events
+// organized by others are not touched. It returns one row per event and the error count.
+func (k *Calendar) DeleteOwnEvents(ctx context.Context, user string, rows [][]string) ([][]string, int) {
+	var out [][]string
+	failed := 0
+	for _, r := range rows {
+		if r[7] != "true" {
+			continue
+		}
+		status := "deleted"
+		tok, err := k.token(ctx, user)
+		if err == nil {
+			err = k.c.JSON(ctx, "DELETE", k.url("/calendars/primary/events/"+url.PathEscape(r[1]), url.Values{"sendUpdates": {"none"}}), tok, nil, nil)
+		}
+		switch s := apiStatus(err); {
+		case s == 404 || s == 410:
+			status = "already gone"
+		case err != nil:
+			status = "ERROR: " + err.Error()
+			failed++
+		}
+		out = append(out, []string{r[1], r[2], r[3], status})
+	}
+	return out, failed
+}
+
 var calTransferHeader = []string{"calendarId", "summary", "newOwner", "method", "status"}
 
 // TransferSecondary transfers the source's secondary calendars to the target and adds

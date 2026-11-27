@@ -96,6 +96,10 @@ var commands = []command{
 			{"drive-transfer", "MODE", "How My Drive is transferred: file by file through the Drive API, or Google's own data transfer [possible values: files, native] [default: files]"},
 			{"skip-shared", "", "Do not touch Drive files the source does not own"},
 			{"retain-role", "ROLE", "Access the source keeps to the transferred files [possible values: none, writer] [default: none]"},
+			{"mail", "MODE", "What is done with the source's mail: copy it into the target's mailbox, only back it up to disk, or back it up and upload the backup as a zip file to the target's Drive [possible values: copy, backup, drive] [default: copy]"},
+			{"delete-own-events", "", "Also delete the future events the source organizes, from every guest's calendar (--execute only)"},
+			{"transfer-owned-groups", "", "Also make the target an owner of the groups the source owns (--execute only)"},
+			{"leave-shared-drives", "", "Also remove the source from its shared drives, once the target is a member (--execute only)"},
 			{"account", "ACTION", "What happens to the source account at the end of --execute [possible values: ask, keep, suspend, delete] [default: ask, or keep with --yes]. delete also adds its address as an alias of the target"},
 			{"copy-groups", "", "Also add the target to the source's groups, with the same role (--execute only)"},
 			{"forward", "", "Also forward the source's new mail to the target (--execute only)"},
@@ -104,13 +108,14 @@ var commands = []command{
 	},
 	{
 		Name:    "gmail",
-		Summary: "Back up a mailbox to disk, or restore a backup into a mailbox",
+		Summary: "Back up a mailbox to disk, restore a backup into a mailbox, or upload it to Drive",
 		Usage: []string{
 			"gwsadmin gmail backup --user <USER> --dir <FOLDER>",
 			"gwsadmin gmail restore --user <USER> --dir <FOLDER> [--label-prefix <LABEL>]",
+			"gwsadmin gmail archive --user <USER> --dir <FOLDER>",
 		},
 		Opts: []opt{
-			{"user", "USER", "Mailbox to back up, or to restore into (required)"},
+			{"user", "USER", "Mailbox to back up, or to restore into; archive: the user whose Drive receives the backup as a zip file (required)"},
 			{"dir", "FOLDER", "Backup folder (required)"},
 			{"label-prefix", "LABEL", "restore: nest the restored mail under this label"},
 		},
@@ -360,7 +365,8 @@ func run(ctx context.Context, argv []string) error {
 		if n > 1 {
 			return errors.New("choose only one of --plan, --execute or --delta")
 		}
-		o := offboardOpts{Source: pos[0], Target: pos[1], Mode: mode, Dir: f["dir"], LabelPrefix: f["label-prefix"], FolderName: f["folder-name"], DriveTransfer: f["drive-transfer"], Account: f["account"],
+		o := offboardOpts{Source: pos[0], Target: pos[1], Mode: mode, Dir: f["dir"], LabelPrefix: f["label-prefix"], FolderName: f["folder-name"], DriveTransfer: f["drive-transfer"], Account: f["account"], Mail: f["mail"],
+			OwnEvents: f["delete-own-events"] != "", OwnedGroups: f["transfer-owned-groups"] != "", LeaveDrives: f["leave-shared-drives"] != "",
 			SkipShared: f["skip-shared"] != "", RetainRole: f["retain-role"], CopyGroups: f["copy-groups"] != "", Forward: f["forward"] != "", Yes: f["yes"] != ""}
 		if err := validateOffboard(&o); err != nil {
 			return err
@@ -372,8 +378,8 @@ func run(ctx context.Context, argv []string) error {
 		return runOffboard(ctx, c, cfg, o)
 
 	case "gmail":
-		if len(rest) == 0 || (rest[0] != "backup" && rest[0] != "restore") {
-			return errors.New("expected `gmail backup` or `gmail restore` (see `gwsadmin gmail --help`)")
+		if len(rest) == 0 || (rest[0] != "backup" && rest[0] != "restore" && rest[0] != "archive") {
+			return errors.New("expected `gmail backup`, `gmail restore` or `gmail archive` (see `gwsadmin gmail --help`)")
 		}
 		pos, f, err := parseArgs(rest[1:], spec)
 		if err != nil {
@@ -389,6 +395,19 @@ func run(ctx context.Context, argv []string) error {
 		auth, err := newAuth(c, cfg)
 		if err != nil {
 			return err
+		}
+		if rest[0] == "archive" {
+			d := &Drive{c: c, auth: auth, admin: cfg.AdminEmail}
+			st, unchanged, err := d.UploadMailBackup(ctx, f["user"], f["dir"])
+			if err != nil {
+				return err
+			}
+			if unchanged {
+				fmt.Printf("%q in the Drive of %s is already up to date\n", st.Name, f["user"])
+			} else {
+				fmt.Printf("Uploaded %q to the Drive of %s (file %s)\n", st.Name, f["user"], st.FileID)
+			}
+			return nil
 		}
 		g := &Gmail{c: c, auth: auth, user: f["user"]}
 		if rest[0] == "backup" {

@@ -16,6 +16,10 @@ type offboardOpts struct {
 	LabelPrefix    string // Gmail label the restored mail is nested under; default Offboarded/<source local part>
 	FolderName     string // Drive folder that receives the transferred files; default "Offboarding - <source>"
 	DriveTransfer  string // files (Drive API, file by file) | native (Admin SDK Data Transfer API)
+	Mail           string // copy (back up and restore into the target) | backup (to disk only) | drive (backup uploaded to the target's Drive)
+	OwnEvents      bool   // delete the future events the source organizes
+	OwnedGroups    bool   // make the target an owner of the groups the source owns
+	LeaveDrives    bool   // remove the source from its shared drives once the target is in
 	Account        string // ask | keep | suspend | delete: what happens to the source account at the end
 	SkipShared     bool
 	RetainRole     string
@@ -68,6 +72,16 @@ func validateOffboard(o *offboardOpts) error {
 		if o.Mode == "delta" {
 			return errors.New("--drive-transfer does not apply to --delta, which only copies mail")
 		}
+	}
+	switch o.Mail {
+	case "":
+		o.Mail = "copy"
+	case "copy", "backup", "drive":
+	default:
+		return fmt.Errorf("invalid --mail: %s (copy|backup|drive)", o.Mail)
+	}
+	if (o.OwnEvents || o.OwnedGroups || o.LeaveDrives) && o.Mode != "execute" {
+		return errors.New("--delete-own-events, --transfer-owned-groups and --leave-shared-drives only apply to --execute")
 	}
 	switch o.Account {
 	case "":
@@ -171,7 +185,7 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	if src.CustomerID != "" && tgt.CustomerID != "" && src.CustomerID != tgt.CustomerID {
 		return errors.New("source and target belong to different Workspace accounts")
 	}
-	need := map[string]bool{scopeGroupMember: o.CopyGroups, scopeGmailSharing: o.Forward, scopeDataTransfer: o.native(),
+	need := map[string]bool{scopeGroupMember: o.CopyGroups || o.OwnedGroups, scopeGmailSharing: o.Forward, scopeDataTransfer: o.native(),
 		scopeUserWrite: o.Account == accountSuspend || o.Account == accountDelete}
 	okS, granted := checkDelegation(ctx, auth, cfg, o.Source, os.Stdout, need, true)
 	okT, _ := checkDelegation(ctx, auth, cfg, o.Target, os.Stdout, need, false)
@@ -188,7 +202,7 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	var driveApp *dtApplication
 
 	// 2. Inventory (read-only). The incremental Gmail mode does not need it.
-	var sdRows, groupRows [][]string
+	var sdRows, groupRows, evRows [][]string
 	var cals []calEntry
 	if o.Mode != "delta" {
 		fmt.Println("\n[2] Inventory")
@@ -207,7 +221,6 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		// A source without Google Calendar (service off, or a suspended account) answers
 		// notACalendarUser. There is nothing to list or transfer then, so the calendar
 		// reports stay empty and the rest of the offboarding goes on.
-		var evRows [][]string
 		if cals, err = cal.Secondary(ctx, o.Source); apiReason(err) == "notACalendarUser" {
 			fmt.Printf("  warning: calendars skipped: %s has no Google Calendar (service off or account suspended); secondary calendars will not be transferred\n", o.Source)
 			cals = nil
@@ -227,7 +240,7 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		// Like the other reports, a failed group listing does not block the offboarding,
 		// unless the groups are about to be copied.
 		if groupRows, err = Groups(ctx, c, auth, cfg, o.Source); err != nil {
-			if o.CopyGroups {
+			if o.CopyGroups || o.OwnedGroups {
 				return err
 			}
 			fmt.Printf("  warning: group report skipped: %v\n", err)
@@ -331,6 +344,12 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	}
 
 	what := "The source's new mail will be backed up and restored into the target."
+	switch o.Mail {
+	case "backup":
+		what = "The source's new mail will be backed up to disk."
+	case "drive":
+		what = "The source's new mail will be backed up, and the backup uploaded to the target's Drive."
+	}
 	if o.Mode == "execute" {
 		ownedCals := 0
 		for i := range cals {
@@ -338,11 +357,38 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 				ownedCals++
 			}
 		}
+		ownEvents, ownedGroups := 0, 0
+		for _, r := range evRows {
+			if r[7] == "true" {
+				ownEvents++
+			}
+		}
+		for _, r := range groupRows {
+			if r[4] == "OWNER" {
+				ownedGroups++
+			}
+		}
+		mail := fmt.Sprintf("back up all of %s's Gmail and restore it into %s under the label %s", o.Source, o.Target, o.LabelPrefix)
+		switch o.Mail {
+		case "backup":
+			mail = fmt.Sprintf("back up all of %s's Gmail to %s; nothing is restored into %s (--mail backup)", o.Source, backup, o.Target)
+		case "drive":
+			mail = fmt.Sprintf("back up all of %s's Gmail and upload it as one zip file to the Drive of %s;\n    nothing is restored into the mailbox (--mail drive)", o.Source, o.Target)
+		}
 		what = fmt.Sprintf(`The following will be done:
-  - back up all of %s's Gmail and restore it into %s under the label %s
-  - give %s the same role on %d shared drives
+  - %s
+  - make %s a member of the source's %d shared drives, with the same role where it is not one yet
   - transfer %d secondary calendars`,
-			o.Source, o.Target, o.LabelPrefix, o.Target, len(sdRows), ownedCals)
+			mail, o.Target, len(sdRows), ownedCals)
+		if o.LeaveDrives {
+			what += fmt.Sprintf("\n  - remove %s from those shared drives (--leave-shared-drives)", o.Source)
+		}
+		if o.OwnEvents {
+			what += fmt.Sprintf("\n  - delete the %d future events %s organizes, from every guest's calendar (--delete-own-events)", ownEvents, o.Source)
+		}
+		if o.OwnedGroups {
+			what += fmt.Sprintf("\n  - make %s an owner of the %d groups the source owns (--transfer-owned-groups)", o.Target, ownedGroups)
+		}
 		owned, shared := 0, 0
 		if o.native() {
 			what += fmt.Sprintf(`
@@ -403,16 +449,35 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	fmt.Printf("  new: %d, skipped: %d\n", bst.Saved, bst.Skipped)
 
 	// 4. Restore under a label
-	fmt.Println("\n[4] Restoring into", o.Target, "under the label", o.LabelPrefix)
-	rst, rfail, err := gTgt.Restore(ctx, backup, o.LabelPrefix)
-	if len(rfail) > 0 {
-		_ = writeCSV(rp("gmail-restore-errors.csv"), []string{"id", "file", "error"}, rfail)
-		failures += len(rfail)
+	switch o.Mail {
+	case "backup":
+		fmt.Printf("\n[4] Mail is not restored into %s (--mail backup); the backup stays in %s\n", o.Target, backup)
+	case "drive":
+		fmt.Printf("\n[4] Uploading the mail backup to the Drive of %s\n", o.Target)
+		st, unchanged, err := drive.UploadMailBackup(ctx, o.Target, backup)
+		switch {
+		case err != nil:
+			// Counted as a failure, so the source account is not closed with its mail
+			// only on this machine.
+			failures++
+			fmt.Printf("  ERROR: %v\n", err)
+		case unchanged:
+			fmt.Printf("  %q is already up to date\n", st.Name)
+		default:
+			fmt.Printf("  uploaded as %q (file %s); a copy stays in %s\n", st.Name, st.FileID, backup)
+		}
+	default:
+		fmt.Println("\n[4] Restoring into", o.Target, "under the label", o.LabelPrefix)
+		rst, rfail, err := gTgt.Restore(ctx, backup, o.LabelPrefix)
+		if len(rfail) > 0 {
+			_ = writeCSV(rp("gmail-restore-errors.csv"), []string{"id", "file", "error"}, rfail)
+			failures += len(rfail)
+		}
+		if err != nil {
+			return fmt.Errorf("Gmail restore: %w", err)
+		}
+		fmt.Printf("  restored: %d, failed: %d\n", rst.Restored, rst.Failed+rst.Missing)
 	}
-	if err != nil {
-		return fmt.Errorf("Gmail restore: %w", err)
-	}
-	fmt.Printf("  restored: %d, failed: %d\n", rst.Restored, rst.Failed+rst.Missing)
 
 	if o.Mode == "delta" {
 		fmt.Println("\nIncremental Gmail sync finished.")
@@ -424,8 +489,8 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 
 	// 5. Shared drive memberships
 	if len(sdRows) > 0 {
-		fmt.Println("\n[5] Replicating shared drive memberships")
-		rows, f := drive.ReplicateSharedDriveACLs(ctx, sdRows, o.Target)
+		fmt.Println("\n[5] Handing over shared drive memberships")
+		rows, f := drive.HandOverSharedDrives(ctx, sdRows, o.Source, o.Target, o.LeaveDrives)
 		failures += f
 		if err := writeCSV(rp("shared-drives-result.csv"), []string{"id", "name", "user", "role", "status"}, rows); err != nil {
 			return err
@@ -441,6 +506,16 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		return err
 	}
 	fmt.Printf("  %d calendars, %d errors\n", len(crow), f)
+
+	if o.OwnEvents {
+		fmt.Println("\n[6] Deleting the future events the source organizes")
+		rows, f := cal.DeleteOwnEvents(ctx, o.Source, evRows)
+		failures += f
+		if err := writeCSV(rp("events-result.csv"), eventsResultHeader, rows); err != nil {
+			return err
+		}
+		fmt.Printf("  %d events, %d errors\n", len(rows), f)
+	}
 
 	// 7. My Drive
 	if o.native() {
@@ -480,6 +555,16 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		rows, f := CopyGroups(ctx, c, auth, cfg, groupRows, o.Target)
 		failures += f
 		if err := writeCSV(rp("groups-result.csv"), []string{"groupEmail", "groupId", "user", "role", "status"}, rows); err != nil {
+			return err
+		}
+		fmt.Printf("  %d groups, %d errors\n", len(rows), f)
+	}
+
+	if o.OwnedGroups {
+		fmt.Println("\n[8] Making the target an owner of the groups the source owns")
+		rows, f := TransferOwnedGroups(ctx, c, auth, cfg, groupRows, o.Target)
+		failures += f
+		if err := writeCSV(rp("owned-groups-result.csv"), []string{"groupEmail", "groupId", "user", "role", "status"}, rows); err != nil {
 			return err
 		}
 		fmt.Printf("  %d groups, %d errors\n", len(rows), f)

@@ -123,6 +123,36 @@ func CopyGroups(ctx context.Context, c *Client, a *Auth, cfg *Config, rows [][]s
 	return out, failed
 }
 
+// TransferOwnedGroups makes `target` an owner of every group the source owns (rows from
+// Groups). A target that is already a member is promoted. The source stays an owner
+// until its account is deleted. It returns one result row per owned group and the error count.
+func TransferOwnedGroups(ctx context.Context, c *Client, a *Auth, cfg *Config, rows [][]string, target string) ([][]string, int) {
+	var out [][]string
+	failed := 0
+	for _, r := range rows {
+		groupEmail, groupID := r[1], r[3]
+		if r[4] != "OWNER" {
+			continue
+		}
+		status := "added as owner"
+		tok, err := a.Token(ctx, cfg.AdminEmail, scopeGroupMember)
+		if err == nil {
+			members := "/admin/directory/v1/groups/" + url.PathEscape(groupID) + "/members"
+			err = c.JSON(ctx, "POST", c.URL(hostAdmin, members, url.Values{"fields": {"id"}}), tok, map[string]string{"email": target, "role": "OWNER"}, nil)
+			if apiStatus(err) == 409 {
+				status = "promoted to owner"
+				err = c.JSON(ctx, "PATCH", c.URL(hostAdmin, members+"/"+url.PathEscape(target), url.Values{"fields": {"role"}}), tok, map[string]string{"role": "OWNER"}, nil)
+			}
+		}
+		if err != nil {
+			status = "ERROR: " + err.Error()
+			failed++
+		}
+		out = append(out, []string{groupEmail, groupID, target, "OWNER", status})
+	}
+	return out, failed
+}
+
 // ---- Licenses ----
 
 // licenseProducts are the product IDs of the Enterprise License Manager API

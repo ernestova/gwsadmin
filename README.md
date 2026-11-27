@@ -148,6 +148,11 @@ disk; signs through IAM Credentials with your Google Cloud session; use it when 
 | `--drive-transfer native` | Move My Drive with Google's own data transfer instead of file by file (see below) |
 | `--skip-shared` | Do not touch Drive files the source does not own |
 | `--retain-role writer` | The source keeps editor access to the transferred files |
+| `--mail backup` | Only back the mail up to disk; nothing is restored into the target's mailbox |
+| `--mail drive` | Back the mail up and upload the backup, as one zip file, to the target's Drive; nothing is restored into the mailbox |
+| `--delete-own-events` | Also delete the future events the source organizes, from every guest's calendar |
+| `--transfer-owned-groups` | Also make the target an owner of the groups the source owns |
+| `--leave-shared-drives` | Also remove the source from its shared drives, once the target is a member |
 | `--account ask\|keep\|suspend\|delete` | What happens to the source account at the end (see below). Default: `ask`, or `keep` with `--yes` |
 | `--copy-groups` | Also add the target to the source's groups, with the same role |
 | `--forward` | Also forward the source's new mail to the target |
@@ -166,11 +171,11 @@ suspended or deleted when you ask for it (`--account`, or the question at the en
 | Mail | - | **Copied** into the target under `Offboarded/<name>`, with dates, senders and unread state | Everything; the mailbox is untouched |
 | Gmail labels | - | Recreated as sub-labels (`Offboarded/ana/Clients`, `Offboarded/ana/INBOX`) | Unchanged |
 | My Drive files and folders | `drive-preview.csv` | **Ownership transferred** to the target, under one folder, structure preserved | Access removed, unless `--retain-role writer` |
-| Shared drives | `shared-drives.csv` | Target gets the same role; files do not move | Still a member |
+| Shared drives | `shared-drives.csv` | Target gets the same role, unless it is already a member (its role is then left as it is); files do not move | Still a member, unless `--leave-shared-drives` |
 | Files of other owners shared with the source | in `drive-preview.csv` | Target gets the same access (skip with `--skip-shared`) | Keeps access |
 | Secondary calendars | `calendars.csv` | Data ownership transferred, added to the target's list | - |
-| Future events on the primary calendar | `future-events.csv` | Reported only | Unchanged |
-| Groups | `groups.csv` with the role in each | Reported only; with `--copy-groups` the target is added with the same role | Still a member |
+| Future events on the primary calendar | `future-events.csv` | Reported only; with `--delete-own-events` the ones the source organizes are deleted, whole series included, without emailing the guests | Unchanged |
+| Groups | `groups.csv` with the role in each | Reported only; with `--copy-groups` the target is added with the same role; with `--transfer-owned-groups` it becomes an owner of the groups the source owns | Still a member |
 | Forwarding, filters, send-as, delegates, vacation responder | `gmail-settings.csv` | Reported only; with `--forward` new mail is forwarded to the target | Unchanged |
 | Licenses | `licenses.csv` (source and target) | Reported only | Still assigned and billed |
 | Aliases, org unit, admin role | `account.csv` | Reported only | Unchanged |
@@ -199,6 +204,13 @@ Things to know:
   kept. Nothing is suspended or deleted when the run had errors or the Drive data transfer
   has not finished. `--forward` cannot be combined with suspending or deleting, because
   forwarding stops with the account. It needs the optional `admin.directory.user` scope.
+- **Mail without the mailbox.** A large mailbox does not have to land in the target's
+  Gmail. `--mail backup` leaves it on this machine only, and `--mail drive` also uploads it
+  to the target's My Drive as `Mail backup - <source>.zip`: one `.eml` file per message,
+  by year and month, plus `index.jsonl` with their labels. A later run replaces the content
+  of the same Drive file, and uploads nothing if there is no new mail. An existing backup
+  folder can be uploaded at any time with `gwsadmin gmail archive --user <owner> --dir
+  <folder>`, and restored into any mailbox with `gwsadmin gmail restore`.
 - **`--drive-transfer native`.** By default My Drive is moved file by file through the Drive
   API, which lists every file first and can take hours on a large Drive. With
   `--drive-transfer native` the tool asks Google to do it instead, through the Admin SDK

@@ -90,27 +90,91 @@ func (d *Drive) SharedDriveACLs(ctx context.Context, user string) ([][]string, e
 	return rows, nil
 }
 
-// ReplicateSharedDriveACLs gives `target` the role the source had on each shared drive
-// (rows from SharedDriveACLs). It returns one result row per drive and the error count.
-func (d *Drive) ReplicateSharedDriveACLs(ctx context.Context, rows [][]string, target string) ([][]string, int) {
+// HandOverSharedDrives makes sure `target` is a member of every shared drive the source
+// is a direct member of (rows from SharedDriveACLs), and with removeSource takes the
+// source out of them. A target that is already a member keeps the role it has: asking
+// for the source's role again could lower it. The one exception is a drive that would be
+// left without an organizer, where the target is made one. It returns one result row per
+// drive and the error count.
+func (d *Drive) HandOverSharedDrives(ctx context.Context, rows [][]string, source, target string, removeSource bool) ([][]string, int) {
 	var out [][]string
 	failed := 0
-	for _, r := range rows {
-		driveID, name, role := r[1], r[2], r[5]
-		status := "ok"
-		tok, err := d.token(ctx, d.admin)
-		if err == nil {
-			q := url.Values{"supportsAllDrives": {"true"}, "useDomainAdminAccess": {"true"}, "sendNotificationEmail": {"false"}, "fields": {"id"}}
-			err = d.c.JSON(ctx, "POST", d.url("/files/"+url.PathEscape(driveID)+"/permissions", q), tok,
-				map[string]string{"type": "user", "role": role, "emailAddress": target}, nil)
+	adminQ := func(extra url.Values) url.Values {
+		q := url.Values{"supportsAllDrives": {"true"}, "useDomainAdminAccess": {"true"}}
+		for k, v := range extra {
+			q[k] = v
 		}
+		return q
+	}
+	for _, r := range rows {
+		driveID, name, srcPerm, role := r[1], r[2], r[4], r[5]
+		status, err := d.handOverSharedDrive(ctx, adminQ, driveID, srcPerm, role, source, target, removeSource)
 		if err != nil {
-			status = "ERROR: " + err.Error()
+			if status != "" {
+				status += "; "
+			}
+			status += "ERROR: " + err.Error()
 			failed++
 		}
 		out = append(out, []string{driveID, name, target, role, status})
 	}
 	return out, failed
+}
+
+func (d *Drive) handOverSharedDrive(ctx context.Context, adminQ func(url.Values) url.Values, driveID, srcPerm, role, source, target string, removeSource bool) (string, error) {
+	base := "/files/" + url.PathEscape(driveID) + "/permissions"
+	var perms []drivePermission
+	lq := adminQ(url.Values{"pageSize": {"100"}, "fields": {"nextPageToken,permissions(id,type,role,emailAddress)"}})
+	err := d.c.pages(ctx, hostDrive, "/drive/v3"+base, lq, func() (string, error) { return d.token(ctx, d.admin) }, func(page json.RawMessage) error {
+		var p struct {
+			Permissions []drivePermission `json:"permissions"`
+		}
+		if err := json.Unmarshal(page, &p); err != nil {
+			return err
+		}
+		perms = append(perms, p.Permissions...)
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("read the members: %w", err)
+	}
+	var mine *drivePermission
+	otherOrganizers := 0
+	for i, p := range perms {
+		switch {
+		case p.Type == "user" && strings.EqualFold(p.EmailAddress, target):
+			mine = &perms[i]
+		case p.Role == "organizer" && !(p.Type == "user" && strings.EqualFold(p.EmailAddress, source)):
+			otherOrganizers++
+		}
+	}
+	tok, err := d.token(ctx, d.admin)
+	if err != nil {
+		return "", err
+	}
+	status := "ok"
+	switch {
+	case mine == nil:
+		q := adminQ(url.Values{"sendNotificationEmail": {"false"}, "fields": {"id"}})
+		if err := d.c.JSON(ctx, "POST", d.url(base, q), tok, map[string]string{"type": "user", "role": role, "emailAddress": target}, nil); err != nil {
+			return "", err
+		}
+	case removeSource && role == "organizer" && mine.Role != "organizer" && otherOrganizers == 0:
+		q := adminQ(url.Values{"fields": {"id"}})
+		if err := d.c.JSON(ctx, "PATCH", d.url(base+"/"+url.PathEscape(mine.ID), q), tok, map[string]string{"role": "organizer"}, nil); err != nil {
+			return "", fmt.Errorf("make the target an organizer: %w", err)
+		}
+		status = "already a member as " + mine.Role + "; made organizer so the drive keeps one"
+	default:
+		status = "already a member as " + mine.Role + " (left unchanged)"
+	}
+	if !removeSource {
+		return status, nil
+	}
+	if err := d.c.JSON(ctx, "DELETE", d.url(base+"/"+url.PathEscape(srcPerm), adminQ(nil)), tok, nil, nil); err != nil && apiStatus(err) != 404 {
+		return status, fmt.Errorf("remove the source: %w", err)
+	}
+	return status + "; source removed", nil
 }
 
 // ---- My Drive transfer ----

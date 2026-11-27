@@ -62,6 +62,15 @@ func apiReason(err error) string {
 	return ""
 }
 
+// backoff is the wait before retry n (1-based): exponential, capped at a minute.
+func backoff(n int) time.Duration {
+	wait := time.Duration(1<<uint(n)) * time.Second
+	if n > 5 || wait > 60*time.Second {
+		wait = 60 * time.Second
+	}
+	return wait
+}
+
 // Client makes HTTP requests with retries and exponential backoff.
 type Client struct {
 	HTTP *http.Client
