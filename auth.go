@@ -30,6 +30,8 @@ const (
 	scopeGroupsRead   = "https://www.googleapis.com/auth/admin.directory.group.readonly"
 	scopeGroupMember  = "https://www.googleapis.com/auth/admin.directory.group.member"
 	scopeLicensing    = "https://www.googleapis.com/auth/apps.licensing"
+	scopeDataTransfer = "https://www.googleapis.com/auth/admin.datatransfer"
+	scopeUserWrite    = "https://www.googleapis.com/auth/admin.directory.user"
 	scopeGmailRead    = "https://www.googleapis.com/auth/gmail.readonly"
 	scopeGmailInsert  = "https://www.googleapis.com/auth/gmail.insert"
 	scopeGmailLabels  = "https://www.googleapis.com/auth/gmail.labels"
@@ -51,6 +53,8 @@ var scopeTable = []scopeSpec{
 	{scopeGroupsRead, true, ""},
 	{scopeLicensing, true, "license report"},
 	{scopeGroupMember, true, "--copy-groups"},
+	{scopeDataTransfer, true, "--drive-transfer native"},
+	{scopeUserWrite, true, "--account suspend|delete"},
 	{scopeGmailRead, false, ""},
 	{scopeGmailInsert, false, ""},
 	{scopeGmailLabels, false, ""},

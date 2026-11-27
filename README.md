@@ -145,8 +145,10 @@ disk; signs through IAM Credentials with your Google Cloud session; use it when 
 | `--dir <folder>` | Working folder (default `~/workspace-offboarding/<source>__<target>`) |
 | `--label-prefix <label>` | Gmail label for the restored mail (default `Offboarded/<source name>`) |
 | `--folder-name <name>` | Drive folder for the transferred files (default `Offboarding - <source>`) |
+| `--drive-transfer native` | Move My Drive with Google's own data transfer instead of file by file (see below) |
 | `--skip-shared` | Do not touch Drive files the source does not own |
 | `--retain-role writer` | The source keeps editor access to the transferred files |
+| `--account ask\|keep\|suspend\|delete` | What happens to the source account at the end (see below). Default: `ask`, or `keep` with `--yes` |
 | `--copy-groups` | Also add the target to the source's groups, with the same role |
 | `--forward` | Also forward the source's new mail to the target |
 | `--yes` | Skip the confirmation |
@@ -154,8 +156,8 @@ disk; signs through IAM Credentials with your Google Cloud session; use it when 
 Source and target may be in different domains of the same Workspace account. Both must be
 primary addresses, not aliases.
 
-Exit code `2` means the run finished but some items failed. The source account is never
-deleted or suspended.
+Exit code `2` means the run finished but some items failed. The source account is only
+suspended or deleted when you ask for it (`--account`, or the question at the end).
 
 ## What an offboarding does
 
@@ -189,6 +191,25 @@ Things to know:
   delete the account.
 - **Resumable.** A run that is interrupted can be started again: mail is not imported twice
   and Drive finishes moving what already changed owner.
+- **The source account.** At the end of `--execute` the tool asks what to do with it: keep
+  it active, suspend it, or delete it. Deleting asks you to type the address, and then adds
+  that address (and the account's own aliases) as aliases of the target, so mail sent to
+  it keeps arriving; Google keeps a deleted account restorable for 20 days. `--account`
+  answers the question in advance, and with `--yes` and no `--account` the account is
+  kept. Nothing is suspended or deleted when the run had errors or the Drive data transfer
+  has not finished. `--forward` cannot be combined with suspending or deleting, because
+  forwarding stops with the account. It needs the optional `admin.directory.user` scope.
+- **`--drive-transfer native`.** By default My Drive is moved file by file through the Drive
+  API, which lists every file first and can take hours on a large Drive. With
+  `--drive-transfer native` the tool asks Google to do it instead, through the Admin SDK
+  Data Transfer API (the transfer the Admin console offers under "Transfer data"), and
+  waits for it. Nothing is listed: there is no `drive-preview.csv` and no file count.
+  Google decides where the files land in the target's Drive, so `--folder-name`,
+  `--retain-role` and `--skip-shared` do not apply, and files of other owners shared with
+  the source are not shared with the target. The transfer ID is kept in
+  `reports/drive-transfer.json`; if the wait (30 minutes) runs out, the same command picks
+  the transfer up again instead of starting a second one. It needs the optional
+  `admin.datatransfer` scope.
 
 ## Delegated scopes
 
@@ -205,6 +226,8 @@ Admin console before authorizing; only the listed feature is lost.
 | `gmail.insert` | each user | required: restore |
 | `gmail.labels` | each user | required: create labels |
 | `gmail.settings.sharing` | each user | optional: `--forward` |
+| `admin.directory.user` | administrator | optional: `--account suspend` and `--account delete` |
+| `admin.datatransfer` | administrator | optional: `--drive-transfer native` |
 | `drive` | each user | required: Drive transfer |
 | `calendar` | each user | required: calendar transfer |
 
@@ -236,12 +259,13 @@ Verified:
   retries, multipart import, `--plan` writes nothing, `--delta` does not duplicate mail,
   Drive resume, keyless mode, optional scopes, groups, forwarding, the settings and license
   reports, alias, unknown-user and cross-account rejection, and the per-system gcloud install plan.
-- `gwsadmin doctor` before provisioning, against real Google, on macOS.
+- `gwsadmin doctor` and `gwsadmin setup` (key and keyless mode) against real Google Cloud,
+  with the stage 1 live test described under Development.
 - The code compiles and passes `go vet` for macOS, Linux and Windows (amd64 and arm64). The
   CI badge above shows whether the tests currently pass on all three.
 
 **Not verified: no offboarding has run against real Google yet, and nobody has run the binary
-by hand on Windows or Linux (CI runs the test suite there).** In particular: `setup`, `calendars.transferOwnership` while
+by hand on Windows or Linux (CI runs the test suite there).** In particular: `calendars.transferOwnership` while
 impersonating the administrator, moving files with `addParents` alone, `--forward` between
 two users of the same account, the Licensing listing, and `doctor --install` on any system.
 Start with `doctor`, `setup` and a `--plan` on two test accounts, and make the first
@@ -253,6 +277,27 @@ Start with `doctor`, `setup` and a `--plan` on two test accounts, and make the f
 go test ./...                 # runs against a simulated Google, needs no credentials
 scripts/release.sh 0.0.0      # cross-compiles every archive into ./dist
 ```
+
+### Live tests
+
+`live_test.go` runs the tool against the real Google APIs. It is excluded from the normal
+test run and from CI by the `live` build tag.
+
+| Stage | What it does | Needs |
+|---|---|---|
+| 1. Provisioning: `TestLiveProvisioning` | Creates a `gwsadmin-live-*` project, checks everything `setup` promises in key and keyless mode, then deletes the project | A Google Cloud session |
+| 2. Workspace, read-only: `TestLiveDelegation`, `TestLivePlan`, `TestLiveGmailBackup` | Reads two accounts: scopes, a full plan, a mail backup | An installation that is set up and authorized, and two accounts |
+| 3. Workspace, writes: `TestLiveExecute` | A full `offboard --execute` between the two accounts, then verifies mail, Drive and calendars | The same, plus `GWSADMIN_LIVE_EXECUTE=1`. **Use throwaway test accounts** |
+
+```sh
+go test -tags live -run TestLiveProvisioning -v -timeout 20m
+
+export GWSADMIN_LIVE_SOURCE=leaver@example.com GWSADMIN_LIVE_TARGET=receiver@example.com
+go test -tags live -run 'TestLiveDelegation|TestLivePlan|TestLiveGmailBackup' -v -timeout 30m
+GWSADMIN_LIVE_EXECUTE=1 go test -tags live -run TestLiveExecute -v -timeout 60m
+```
+
+The header of `live_test.go` lists the optional variables.
 
 Every push runs the tests on Linux, macOS and Windows. Pushing a tag publishes a release
 with the six archives and their checksums:

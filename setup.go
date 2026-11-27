@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -50,8 +49,7 @@ func randomSuffix(n int) string {
 
 func confirm(prompt string) bool {
 	fmt.Print(prompt + " [y/N]: ")
-	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	switch strings.ToLower(strings.TrimSpace(line)) {
+	switch strings.ToLower(readLine()) {
 	case "y", "yes":
 		return true
 	}
@@ -218,6 +216,21 @@ func runSetup(ctx context.Context, c *Client, o setupOpts) error {
 		})
 		if err := c.JSON(ctx, "POST", c.URL(hostIAM, saRes+":setIamPolicy", nil), tok, map[string]any{"policy": policy}, nil); err != nil {
 			return fmt.Errorf("setIamPolicy: %w", err)
+		}
+		// A new IAM grant takes a minute or so to apply. Wait for it here, so the first
+		// command after setup does not fail with a confusing "permission denied".
+		fmt.Println("Waiting for the grant to take effect (usually about a minute)...")
+		probe := &iamSigner{c: c, saEmail: sa.Email}
+		for i := 0; ; i++ {
+			_, err := probe.Sign(ctx, []byte(`{}`))
+			if err == nil {
+				break
+			}
+			if apiStatus(err) != 403 || i >= 12 {
+				fmt.Printf("  warning: signing as the service account is not confirmed yet (%v)\n  `gwsadmin doctor` shows when it works\n", err)
+				break
+			}
+			sleep(15 * time.Second)
 		}
 	} else {
 		fmt.Println("Creating the service account key...")

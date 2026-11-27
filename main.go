@@ -80,7 +80,7 @@ var commands = []command{
 		Name:    "offboard",
 		Summary: "Move a departing user's mail, Drive files and calendars to another user",
 		Usage:   []string{"gwsadmin offboard [OPTIONS] <SOURCE> <TARGET>"},
-		About: "Without a mode it only plans. The source account is never deleted or suspended.\n" +
+		About: "Without a mode it only plans. The source account is only suspended or deleted if you ask for it.\n" +
 			"Exit code 2 means the run finished but some items failed.",
 		Args: []opt{
 			{"SOURCE", "", "Primary address of the departing user"},
@@ -93,8 +93,10 @@ var commands = []command{
 			{"dir", "FOLDER", "Working folder [default: ~/workspace-offboarding/<SOURCE>__<TARGET>]"},
 			{"label-prefix", "LABEL", "Gmail label the restored mail is nested under [default: Offboarded/<source name>]"},
 			{"folder-name", "NAME", "Drive folder that receives the transferred files [default: Offboarding - <SOURCE>]"},
+			{"drive-transfer", "MODE", "How My Drive is transferred: file by file through the Drive API, or Google's own data transfer [possible values: files, native] [default: files]"},
 			{"skip-shared", "", "Do not touch Drive files the source does not own"},
 			{"retain-role", "ROLE", "Access the source keeps to the transferred files [possible values: none, writer] [default: none]"},
+			{"account", "ACTION", "What happens to the source account at the end of --execute [possible values: ask, keep, suspend, delete] [default: ask, or keep with --yes]. delete also adds its address as an alias of the target"},
 			{"copy-groups", "", "Also add the target to the source's groups, with the same role (--execute only)"},
 			{"forward", "", "Also forward the source's new mail to the target (--execute only)"},
 			{"yes", "", "Do not ask for confirmation"},
@@ -358,7 +360,7 @@ func run(ctx context.Context, argv []string) error {
 		if n > 1 {
 			return errors.New("choose only one of --plan, --execute or --delta")
 		}
-		o := offboardOpts{Source: pos[0], Target: pos[1], Mode: mode, Dir: f["dir"], LabelPrefix: f["label-prefix"], FolderName: f["folder-name"],
+		o := offboardOpts{Source: pos[0], Target: pos[1], Mode: mode, Dir: f["dir"], LabelPrefix: f["label-prefix"], FolderName: f["folder-name"], DriveTransfer: f["drive-transfer"], Account: f["account"],
 			SkipShared: f["skip-shared"] != "", RetainRole: f["retain-role"], CopyGroups: f["copy-groups"] != "", Forward: f["forward"] != "", Yes: f["yes"] != ""}
 		if err := validateOffboard(&o); err != nil {
 			return err

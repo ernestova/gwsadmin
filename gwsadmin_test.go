@@ -53,20 +53,28 @@ type fakeGoogle struct {
 	pub  *rsa.PublicKey
 	priv *rsa.PrivateKey
 
-	mu              sync.Mutex
-	deniedScopes    map[string]bool
-	mutations       []string // "<actor> <METHOD> <path>?<query>"
-	msgs            []fakeMsg
-	imports         []imported
-	targetLabels    map[string]string // name -> id
-	destFolder      bool
-	calTransferErr  bool
-	flaky429        int
-	extraFiles      []map[string]any
-	issuedScopes    []string
-	groupConflict   bool
-	groupsForbidden bool
-	deniedPerms     map[string]bool
+	mu                sync.Mutex
+	deniedScopes      map[string]bool
+	mutations         []string // "<actor> <METHOD> <path>?<query>"
+	msgs              []fakeMsg
+	imports           []imported
+	targetLabels      map[string]string // name -> id
+	destFolder        bool
+	calTransferErr    bool
+	flaky429          int
+	extraFiles        []map[string]any
+	issuedScopes      []string
+	groupConflict     bool
+	signJwtDenied     int // signJwt calls to refuse first, like a grant that has not applied yet
+	groupsForbidden   bool
+	aliasConflicts    int              // alias POSTs answered 409 first, like an address not released yet
+	deleteFails       bool             // refuse to delete users
+	aliases           []string         // "<user> <alias>" added
+	transfers         []map[string]any // bodies of the data transfers requested
+	transferPolls     int              // GETs answered "inProgress" before "completed"
+	transferStatus    string           // final status; default "completed"
+	transferInsert5xx bool             // answer the insert with a retryable error
+	deniedPerms       map[string]bool
 }
 
 func (f *fakeGoogle) log(actor string, r *http.Request) {
@@ -125,6 +133,23 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	// ---- Directory ----
+	case strings.HasPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/") && strings.HasSuffix(p, "/aliases") && r.Method == "POST":
+		if f.aliasConflicts > 0 {
+			f.aliasConflicts--
+			apiErr(w, 409, "duplicate", "Entity already exists.")
+			return
+		}
+		user := strings.TrimSuffix(strings.TrimPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/"), "/aliases")
+		f.aliases = append(f.aliases, user+" "+fmt.Sprint(body["alias"]))
+		writeJSON(w, 200, map[string]any{"alias": body["alias"]})
+	case strings.HasPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/") && r.Method == "PATCH":
+		writeJSON(w, 200, map[string]any{"suspended": body["suspended"]})
+	case strings.HasPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/") && r.Method == "DELETE":
+		if f.deleteFails {
+			apiErr(w, 403, "forbidden", "Not Authorized to access this resource/api")
+			return
+		}
+		w.WriteHeader(204)
 	case strings.HasPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/"):
 		if actor != tAdmin {
 			apiErr(w, 403, "forbidden", "not an admin")
@@ -133,9 +158,9 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		email := strings.TrimPrefix(p, "/admin.googleapis.com/admin/directory/v1/users/")
 		switch email {
 		case tSource:
-			writeJSON(w, 200, map[string]any{"primaryEmail": email, "customerId": "C01", "orgUnitPath": "/Sales", "aliases": []string{"ana.alias@example.com"}})
+			writeJSON(w, 200, map[string]any{"id": "1001", "primaryEmail": email, "customerId": "C01", "orgUnitPath": "/Sales", "aliases": []string{"ana.alias@example.com"}})
 		case tTarget, "luis@example.org":
-			writeJSON(w, 200, map[string]any{"primaryEmail": email, "customerId": "C01", "orgUnitPath": "/"})
+			writeJSON(w, 200, map[string]any{"id": "1002", "primaryEmail": email, "customerId": "C01", "orgUnitPath": "/"})
 		case tAdmin:
 			writeJSON(w, 200, map[string]any{"primaryEmail": email, "customerId": "C01", "isAdmin": true})
 		case "ana.alias@example.com":
@@ -163,6 +188,41 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]string{"id": "m1"})
+
+	// ---- Data transfer ----
+	case strings.HasPrefix(p, "/admin.googleapis.com/admin/datatransfer/v1/"):
+		if actor != tAdmin {
+			apiErr(w, 403, "forbidden", "not an admin")
+			return
+		}
+		rest := strings.TrimPrefix(p, "/admin.googleapis.com/admin/datatransfer/v1/")
+		switch {
+		case rest == "applications" && q.Get("customerId") == "C01":
+			writeJSON(w, 200, map[string]any{"applications": []map[string]any{
+				{"id": "435070579839", "name": "Calendar"},
+				{"id": "55656082996", "name": "Drive and Docs"},
+			}})
+		case rest == "transfers" && r.Method == "POST":
+			f.transfers = append(f.transfers, body)
+			if f.transferInsert5xx {
+				apiErr(w, 503, "backendError", "try again")
+				return
+			}
+			body["id"] = fmt.Sprintf("T%d", len(f.transfers))
+			body["overallTransferStatusCode"] = "inProgress"
+			body["requestTime"] = "2026-01-01T00:00:00.000Z"
+			writeJSON(w, 200, body)
+		case strings.HasPrefix(rest, "transfers/") && r.Method == "GET":
+			status := "inProgress"
+			if f.transferPolls > 0 {
+				f.transferPolls--
+			} else if status = f.transferStatus; status == "" {
+				status = "completed"
+			}
+			writeJSON(w, 200, map[string]any{"id": strings.TrimPrefix(rest, "transfers/"), "overallTransferStatusCode": status})
+		default:
+			apiErr(w, 404, "notFound", "unknown data transfer call")
+		}
 
 	// ---- Licensing ----
 	case strings.HasPrefix(p, "/licensing.googleapis.com/apps/licensing/v1/product/"):
@@ -389,7 +449,12 @@ func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.t.Errorf("setIamPolicy lost the existing bindings or etag: %s", pol)
 		}
 		writeJSON(w, 200, body["policy"])
-	case p == "/iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:signJwt":
+	case strings.HasPrefix(p, "/iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/") && strings.HasSuffix(p, ":signJwt"):
+		if f.signJwtDenied > 0 {
+			f.signJwtDenied--
+			apiErr(w, 403, "forbidden", "Permission iam.serviceAccounts.signJwt denied")
+			return
+		}
 		// Sign the way IAM Credentials would, with the key Google holds.
 		if actor != "gcp-admin@example.com" {
 			apiErr(w, 403, "forbidden", "missing roles/iam.serviceAccountTokenCreator")
@@ -874,6 +939,7 @@ func TestKeylessSigning(t *testing.T) {
 
 func TestSetupKeyless(t *testing.T) {
 	f, c, _ := newFake(t)
+	f.signJwtDenied = 2 // setup must wait for the grant instead of leaving a broken install
 	t.Setenv("GWSADMIN_CONFIG_DIR", t.TempDir())
 	t.Setenv("GWSADMIN_ACCESS_TOKEN", "tok:gcp-admin@example.com")
 	if err := runSetup(context.Background(), c, setupOpts{Admin: tAdmin, Project: "my-project", Keyless: true, Yes: true}); err != nil {
@@ -882,6 +948,9 @@ func TestSetupKeyless(t *testing.T) {
 	cfg, err := loadConfig()
 	if err != nil || cfg.AuthMode != "keyless" || cfg.KeyFile != "" {
 		t.Fatalf("config: %+v, %v", cfg, err)
+	}
+	if f.signJwtDenied != 0 || !f.has(":signJwt") {
+		t.Errorf("setup did not wait for signing to work (%d refusals left)", f.signJwtDenied)
 	}
 	if f.has("/keys") || !f.has(":setIamPolicy") {
 		t.Errorf("keyless must not create keys and must set the policy: %v", f.mutations)
@@ -1142,5 +1211,302 @@ func TestDemo(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(wd) })
 	if err := run(context.Background(), []string{"offboard", tSource, tTarget, "--dir", "ana__luis"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNativeDriveTransfer(t *testing.T) {
+	f, c, cfg := newFake(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	state := filepath.Join(dir, "reports", "drive-transfer.json")
+	o := offboardOpts{Source: tSource, Target: tTarget, Dir: dir, DriveTransfer: "native", Yes: true}
+	driveCalls := func() (n int) {
+		for _, m := range f.mutations {
+			// The shared drive membership (SD1) is still replicated; no file is touched.
+			if strings.Contains(m, "/drive/v3/files") && !strings.Contains(m, "/files/SD1/") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// The plan resolves the application and changes nothing.
+	o.Mode = "plan"
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.mutations) != 0 || len(f.transfers) != 0 {
+		t.Fatalf("the plan made changes: %v", f.mutations)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "reports", "drive-preview.csv")); err == nil {
+		t.Error("the native plan listed the Drive files")
+	}
+
+	// Execute asks Google for one transfer of private and shared files, by user ID, and
+	// touches no file through the Drive API.
+	f.transferPolls = 2
+	o.Mode = "execute"
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(f.transfers) != 1 {
+		t.Fatalf("transfers requested: %d", len(f.transfers))
+	}
+	raw, _ := json.Marshal(f.transfers[0])
+	var got dataTransfer
+	_ = json.Unmarshal(raw, &got)
+	wantParams := []dtParam{{Key: "PRIVACY_LEVEL", Value: []string{"PRIVATE", "SHARED"}}}
+	if got.OldOwner != "1001" || got.NewOwner != "1002" || len(got.Apps) != 1 || got.Apps[0].ApplicationID != "55656082996" ||
+		!reflect.DeepEqual(got.Apps[0].Params, wantParams) {
+		t.Errorf("transfer request: %s", raw)
+	}
+	if n := driveCalls(); n != 0 {
+		t.Errorf("%d Drive file calls in native mode: %v", n, f.mutations)
+	}
+	st, err := readTransferState(state)
+	if err != nil || st == nil || st.ID != "T1" || st.Status != "completed" {
+		t.Fatalf("recorded state: %+v, %v", st, err)
+	}
+
+	// A second run waits for the recorded transfer instead of starting another.
+	if err := runOffboard(ctx, c, cfg, o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.transfers) != 1 {
+		t.Errorf("a second transfer was started: %d", len(f.transfers))
+	}
+}
+
+func TestNativeDriveTransferOutcomes(t *testing.T) {
+	ctx := context.Background()
+	src, tgt := &dirUser{ID: "1001", PrimaryEmail: tSource}, &dirUser{ID: "1002", PrimaryEmail: tTarget}
+	app := &dtApplication{ID: "55656082996", Name: "Drive and Docs"}
+
+	// Still running when the wait runs out: reported as pending, and resumed later.
+	f, c, cfg := newFake(t)
+	auth, err := newAuth(c, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dt := &DataTransfer{c: c, auth: auth, cfg: cfg}
+	state := filepath.Join(t.TempDir(), "drive-transfer.json")
+	f.transferPolls = 1 << 30
+	if _, err := dt.RunDrive(ctx, app, src, tgt, state); !errors.Is(err, errTransferPending) {
+		t.Fatalf("expected a pending transfer, got: %v", err)
+	}
+	f.mu.Lock()
+	f.transferPolls = 0
+	f.mu.Unlock()
+	if st, err := dt.RunDrive(ctx, app, src, tgt, state); err != nil || st.ID != "T1" || len(f.transfers) != 1 {
+		t.Fatalf("resume: %+v, %v, %d transfers", st, err, len(f.transfers))
+	}
+
+	// A status Google does not document is never taken for success.
+	f.mu.Lock()
+	f.transferStatus = "somethingNew"
+	f.mu.Unlock()
+	state2 := filepath.Join(t.TempDir(), "drive-transfer.json")
+	if _, err := dt.RunDrive(ctx, app, src, tgt, state2); !errors.Is(err, errTransferPending) {
+		t.Errorf("unknown status: %v", err)
+	}
+
+	// A failed transfer is an error, and the next run starts a new one.
+	f.mu.Lock()
+	f.transferStatus = "failed"
+	f.mu.Unlock()
+	state3 := filepath.Join(t.TempDir(), "drive-transfer.json")
+	if _, err := dt.RunDrive(ctx, app, src, tgt, state3); err == nil || errors.Is(err, errTransferPending) {
+		t.Errorf("failed transfer: %v", err)
+	}
+	n := len(f.transfers)
+	f.mu.Lock()
+	f.transferStatus = ""
+	f.mu.Unlock()
+	if _, err := dt.RunDrive(ctx, app, src, tgt, state3); err != nil || len(f.transfers) != n+1 {
+		t.Errorf("retry after a failure: %v, %d transfers", err, len(f.transfers)-n)
+	}
+
+	// Starting a transfer is never retried: a second POST could start a second transfer.
+	f.mu.Lock()
+	f.transferInsert5xx = true
+	n = len(f.transfers)
+	f.mu.Unlock()
+	state4 := filepath.Join(t.TempDir(), "drive-transfer.json")
+	if _, err := dt.RunDrive(ctx, app, src, tgt, state4); apiStatus(err) != 503 || len(f.transfers) != n+1 {
+		t.Errorf("insert with a server error: %v, %d POSTs", err, len(f.transfers)-n)
+	}
+	if _, err := os.Stat(state4); err == nil {
+		t.Error("a transfer that was not started was recorded")
+	}
+	f.mu.Lock()
+	f.transferInsert5xx = false
+	f.mu.Unlock()
+
+	// The state of another pair of accounts is refused.
+	if _, err := dt.RunDrive(ctx, app, tgt, src, state3); err == nil || !strings.Contains(err.Error(), "--dir") {
+		t.Errorf("foreign state: %v", err)
+	}
+}
+
+func TestNativeDriveTransferNeedsItsScope(t *testing.T) {
+	f, c, cfg := newFake(t)
+	f.deniedScopes[scopeDataTransfer] = true
+	ctx := context.Background()
+	// The scope is optional: the file-by-file plan does not need it.
+	if err := runOffboard(ctx, c, cfg, offboardOpts{Source: tSource, Target: tTarget, Mode: "plan", Dir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	err := runOffboard(ctx, c, cfg, offboardOpts{Source: tSource, Target: tTarget, Mode: "execute", Dir: t.TempDir(), Yes: true, DriveTransfer: "native"})
+	if err == nil || !strings.Contains(err.Error(), "domainwidedelegation") {
+		t.Fatalf("expected the delegation link, got: %v", err)
+	}
+	if len(f.mutations) != 0 {
+		t.Errorf("changes were made: %v", f.mutations)
+	}
+	for _, o := range []offboardOpts{
+		{DriveTransfer: "native", FolderName: "x"}, {DriveTransfer: "native", SkipShared: true},
+		{DriveTransfer: "native", RetainRole: "writer"}, {DriveTransfer: "native", Mode: "delta"}, {DriveTransfer: "bogus"},
+	} {
+		o.Source, o.Target = tSource, tTarget
+		if o.Mode == "" {
+			o.Mode = "execute"
+		}
+		if err := validateOffboard(&o); err == nil {
+			t.Errorf("accepted: %+v", o)
+		}
+	}
+}
+
+func TestSourceAccountAtTheEnd(t *testing.T) {
+	ctx := context.Background()
+	userCalls := func(f *fakeGoogle) (out []string) {
+		for _, m := range f.mutations {
+			if strings.Contains(m, "/admin/directory/v1/users/") {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	exec := func(c *Client, cfg *Config, o offboardOpts) error {
+		o.Source, o.Target, o.Mode, o.DriveTransfer = tSource, tTarget, "execute", "native"
+		if o.Dir == "" {
+			o.Dir = t.TempDir()
+		}
+		return runOffboard(ctx, c, cfg, o)
+	}
+	old := readLine
+	t.Cleanup(func() { readLine = old })
+	answers := func(lines ...string) {
+		readLine = func() string {
+			if len(lines) == 0 {
+				return ""
+			}
+			l := lines[0]
+			lines = lines[1:]
+			return l
+		}
+	}
+
+	// --yes without --account keeps the account, and so does the default answer.
+	f, c, cfg := newFake(t)
+	if err := exec(c, cfg, offboardOpts{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	answers("y", "")
+	if err := exec(c, cfg, offboardOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := userCalls(f); len(got) != 0 {
+		t.Fatalf("the account was touched: %v", got)
+	}
+
+	// Suspend, chosen at the prompt.
+	answers("y", "s")
+	if err := exec(c, cfg, offboardOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := userCalls(f); len(got) != 1 || !strings.HasPrefix(got[0], tAdmin+" PATCH admin.googleapis.com/admin/directory/v1/users/"+tSource) {
+		t.Fatalf("suspend: %v", got)
+	}
+
+	// Delete needs the address typed; a wrong one keeps the account.
+	f, c, cfg = newFake(t)
+	answers("y", "d", "someone@example.com")
+	if err := exec(c, cfg, offboardOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := userCalls(f); len(got) != 0 {
+		t.Fatalf("deleted without confirmation: %v", got)
+	}
+
+	// Delete: the account goes first, then its address and its aliases become aliases of
+	// the target, waiting while Google still holds the address.
+	f.aliasConflicts = 2
+	dir := t.TempDir()
+	if err := exec(c, cfg, offboardOpts{Yes: true, Account: "delete", Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	got := userCalls(f)
+	if len(got) < 3 || !strings.HasPrefix(got[0], tAdmin+" DELETE admin.googleapis.com/admin/directory/v1/users/"+tSource) {
+		t.Fatalf("delete: %v", got)
+	}
+	if want := []string{tTarget + " " + tSource, tTarget + " ana.alias@example.com"}; !reflect.DeepEqual(f.aliases, want) {
+		t.Errorf("aliases: %v", f.aliases)
+	}
+	if rows := readCSV(t, filepath.Join(dir, "reports", "account-result.csv")); len(rows) != 4 || rows[1][2] != "done" || rows[3][2] != "done" {
+		t.Errorf("account-result.csv: %v", rows)
+	}
+
+	// A deletion that fails adds no alias and is reported.
+	f, c, cfg = newFake(t)
+	f.deleteFails = true
+	if err := exec(c, cfg, offboardOpts{Yes: true, Account: "delete"}); !errors.Is(err, errPartial) {
+		t.Fatalf("failed deletion: %v", err)
+	}
+	if len(f.aliases) != 0 {
+		t.Errorf("aliases added although nothing was deleted: %v", f.aliases)
+	}
+
+	// Nothing is closed while the Drive transfer is still running.
+	f, c, cfg = newFake(t)
+	f.transferPolls = 1 << 30
+	if err := exec(c, cfg, offboardOpts{Yes: true, Account: "delete"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := userCalls(f); len(got) != 0 {
+		t.Fatalf("closed with a transfer pending: %v", got)
+	}
+
+	// The scope is optional: missing, an explicit action stops before any change and the
+	// prompt is not offered.
+	f, c, cfg = newFake(t)
+	f.deniedScopes[scopeUserWrite] = true
+	if err := exec(c, cfg, offboardOpts{Yes: true, Account: "suspend"}); err == nil || !strings.Contains(err.Error(), "domainwidedelegation") {
+		t.Fatalf("expected the delegation link, got: %v", err)
+	}
+	if len(f.mutations) != 0 {
+		t.Errorf("changes were made: %v", f.mutations)
+	}
+	answers("y", "d", tSource)
+	if err := exec(c, cfg, offboardOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := userCalls(f); len(got) != 0 {
+		t.Fatalf("closed without the scope: %v", got)
+	}
+
+	// Options that make no sense together are refused, and the administrator is never closed.
+	for _, o := range []offboardOpts{
+		{Mode: "execute", Account: "delete", Forward: true}, {Mode: "execute", Account: "suspend", Forward: true},
+		{Mode: "plan", Account: "delete"}, {Mode: "execute", Account: "ask", Yes: true}, {Mode: "execute", Account: "bogus"},
+	} {
+		o.Source, o.Target = tSource, tTarget
+		if err := validateOffboard(&o); err == nil {
+			t.Errorf("accepted: %+v", o)
+		}
+	}
+	err := runOffboard(ctx, c, cfg, offboardOpts{Source: tAdmin, Target: tTarget, Mode: "execute", Yes: true, Account: "delete", Dir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "administrator") {
+		t.Errorf("deleting the administrator: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 // dirUser is the part of a Directory user the CLI needs.
 type dirUser struct {
+	ID               string   `json:"id"`
 	PrimaryEmail     string   `json:"primaryEmail"`
 	CustomerID       string   `json:"customerId"`
 	OrgUnitPath      string   `json:"orgUnitPath"`
@@ -29,7 +30,7 @@ func getUser(ctx context.Context, c *Client, a *Auth, cfg *Config, email string)
 		return nil, err
 	}
 	var u dirUser
-	q := url.Values{"fields": {"primaryEmail,customerId,orgUnitPath,suspended,archived,isAdmin,isDelegatedAdmin,aliases"}}
+	q := url.Values{"fields": {"id,primaryEmail,customerId,orgUnitPath,suspended,archived,isAdmin,isDelegatedAdmin,aliases"}}
 	if err := c.JSON(ctx, "GET", c.URL(hostAdmin, "/admin/directory/v1/users/"+url.PathEscape(email), q), tok, nil, &u); err != nil {
 		return nil, fmt.Errorf("user %s: %w", email, err)
 	}

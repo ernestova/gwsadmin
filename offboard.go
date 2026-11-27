@@ -15,6 +15,8 @@ type offboardOpts struct {
 	Dir            string // base folder; default ~/workspace-offboarding/<source>__<target>
 	LabelPrefix    string // Gmail label the restored mail is nested under; default Offboarded/<source local part>
 	FolderName     string // Drive folder that receives the transferred files; default "Offboarding - <source>"
+	DriveTransfer  string // files (Drive API, file by file) | native (Admin SDK Data Transfer API)
+	Account        string // ask | keep | suspend | delete: what happens to the source account at the end
 	SkipShared     bool
 	RetainRole     string
 	CopyGroups     bool // add the target to the source's groups
@@ -49,6 +51,43 @@ func validateOffboard(o *offboardOpts) error {
 	default:
 		return fmt.Errorf("invalid --retain-role: %s (none|writer)", o.RetainRole)
 	}
+	switch o.DriveTransfer {
+	case "":
+		o.DriveTransfer = "files"
+	case "files", "native":
+	default:
+		return fmt.Errorf("invalid --drive-transfer: %s (files|native)", o.DriveTransfer)
+	}
+	o.FolderName = strings.TrimSpace(o.FolderName)
+	if o.native() {
+		// Google decides where the files land and removes nothing from other owners'
+		// files, so the options of the file-by-file transfer have no meaning here.
+		if o.FolderName != "" || o.SkipShared || (o.RetainRole != "" && o.RetainRole != "none") {
+			return errors.New("--folder-name, --skip-shared and --retain-role do not apply to --drive-transfer native")
+		}
+		if o.Mode == "delta" {
+			return errors.New("--drive-transfer does not apply to --delta, which only copies mail")
+		}
+	}
+	switch o.Account {
+	case "":
+		// Asking is the default, but never without a terminal to answer on.
+		if o.Account = accountAsk; o.Yes || o.Mode != "execute" {
+			o.Account = accountKeep
+		}
+	case accountAsk, accountKeep, accountSuspend, accountDelete:
+		if o.Mode != "execute" && o.Account != accountKeep {
+			return errors.New("--account only applies to --execute")
+		}
+		if o.Account == accountAsk && o.Yes {
+			return errors.New("--account ask cannot be combined with --yes; name the action")
+		}
+	default:
+		return fmt.Errorf("invalid --account: %s (ask|keep|suspend|delete)", o.Account)
+	}
+	if o.Forward && (o.Account == accountSuspend || o.Account == accountDelete) {
+		return errors.New("--forward stops working once the account is suspended or deleted; with --account delete the address becomes an alias of the target instead")
+	}
 	if (o.CopyGroups || o.Forward) && o.Mode != "execute" {
 		return errors.New("--copy-groups and --forward only apply to --execute")
 	}
@@ -56,11 +95,14 @@ func validateOffboard(o *offboardOpts) error {
 	if o.LabelPrefix == "" {
 		o.LabelPrefix = "Offboarded/" + o.Source[:strings.LastIndex(o.Source, "@")]
 	}
-	if o.FolderName = strings.TrimSpace(o.FolderName); o.FolderName == "" {
+	if o.FolderName == "" && !o.native() {
 		o.FolderName = "Offboarding - " + o.Source
 	}
 	return nil
 }
+
+// native reports whether My Drive goes through Google's own data transfer.
+func (o *offboardOpts) native() bool { return o.DriveTransfer == "native" }
 
 // offboardUser reads a user and enforces what the rest of the run relies on: the address
 // must be the primary one, because permissions and owners are matched against it.
@@ -123,10 +165,14 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	if err != nil {
 		return err
 	}
+	if o.Account != accountKeep && strings.EqualFold(o.Source, cfg.AdminEmail) {
+		return fmt.Errorf("%s is the administrator this tool acts as; it cannot suspend or delete it (use --account keep)", o.Source)
+	}
 	if src.CustomerID != "" && tgt.CustomerID != "" && src.CustomerID != tgt.CustomerID {
 		return errors.New("source and target belong to different Workspace accounts")
 	}
-	need := map[string]bool{scopeGroupMember: o.CopyGroups, scopeGmailSharing: o.Forward}
+	need := map[string]bool{scopeGroupMember: o.CopyGroups, scopeGmailSharing: o.Forward, scopeDataTransfer: o.native(),
+		scopeUserWrite: o.Account == accountSuspend || o.Account == accountDelete}
 	okS, granted := checkDelegation(ctx, auth, cfg, o.Source, os.Stdout, need, true)
 	okT, _ := checkDelegation(ctx, auth, cfg, o.Target, os.Stdout, need, false)
 	if !okS || !okT {
@@ -138,6 +184,8 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	gSrc := &Gmail{c: c, auth: auth, user: o.Source}
 	gTgt := &Gmail{c: c, auth: auth, user: o.Target}
 	rp := func(n string) string { return filepath.Join(report, n) }
+	dt := &DataTransfer{c: c, auth: auth, cfg: cfg}
+	var driveApp *dtApplication
 
 	// 2. Inventory (read-only). The incremental Gmail mode does not need it.
 	var sdRows, groupRows [][]string
@@ -156,14 +204,19 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		if err := writeCSV(rp("shared-drives.csv"), sharedDriveHeader, sdRows); err != nil {
 			return err
 		}
-		if cals, err = cal.Secondary(ctx, o.Source); err != nil {
+		// A source without Google Calendar (service off, or a suspended account) answers
+		// notACalendarUser. There is nothing to list or transfer then, so the calendar
+		// reports stay empty and the rest of the offboarding goes on.
+		var evRows [][]string
+		if cals, err = cal.Secondary(ctx, o.Source); apiReason(err) == "notACalendarUser" {
+			fmt.Printf("  warning: calendars skipped: %s has no Google Calendar (service off or account suspended); secondary calendars will not be transferred\n", o.Source)
+			cals = nil
+		} else if err != nil {
+			return err
+		} else if evRows, err = cal.FutureEvents(ctx, o.Source); err != nil {
 			return err
 		}
 		if err := writeCSV(rp("calendars.csv"), calendarsHeader, calendarRows(o.Source, cals)); err != nil {
-			return err
-		}
-		evRows, err := cal.FutureEvents(ctx, o.Source)
-		if err != nil {
 			return err
 		}
 		if err := writeCSV(rp("future-events.csv"), eventsHeader, evRows); err != nil {
@@ -241,6 +294,29 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		fmt.Printf("  %d Gmail filters (reported only, never copied)\n", filters)
 	}
 
+	if o.native() {
+		// Read-only: which application Google would transfer, and with which user IDs.
+		if src.ID == "" || tgt.ID == "" {
+			return errors.New("the Directory API returned no user ID for the source or the target")
+		}
+		if driveApp, err = dt.DriveApp(ctx, src.CustomerID); err != nil {
+			return err
+		}
+		fmt.Printf("  Drive data transfer: application %q (%s), from user %s to user %s\n", driveApp.Name, driveApp.ID, src.ID, tgt.ID)
+		if st, err := readTransferState(rp("drive-transfer.json")); err != nil {
+			return err
+		} else if st != nil {
+			fmt.Printf("  a transfer is already recorded here: %s (status: %s); --execute resumes it\n", st.ID, orUnknown(st.Status))
+		}
+	}
+
+	if o.Mode == "plan" && o.native() {
+		fmt.Println("\n[plan] Drive: Google's own data transfer")
+		fmt.Printf("  --execute asks Google to move every My Drive file %s owns to %s.\n", o.Source, o.Target)
+		fmt.Println("  The files are not listed first, and files of other owners shared with the source are not touched.")
+		fmt.Printf("\nPlan written to: %s\nNothing was changed.\n", report)
+		return nil
+	}
 	if o.Mode == "plan" {
 		fmt.Println("\n[plan] Drive transfer preview")
 		rows, err := drive.TransferPreview(ctx, o.Source, o.Target)
@@ -256,22 +332,6 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 
 	what := "The source's new mail will be backed up and restored into the target."
 	if o.Mode == "execute" {
-		// Drive is listed before asking, to say exactly what will be touched.
-		rows, err := drive.TransferPreview(ctx, o.Source, o.Target)
-		if err != nil {
-			return err
-		}
-		if err := writeCSV(rp("drive-preview.csv"), driveHeader, rows); err != nil {
-			return err
-		}
-		owned, shared := 0, 0
-		for _, r := range rows {
-			if r[5] == "owner" {
-				owned++
-			} else {
-				shared++
-			}
-		}
 		ownedCals := 0
 		for i := range cals {
 			if cals[i].ownedBy(o.Source) {
@@ -281,17 +341,43 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		what = fmt.Sprintf(`The following will be done:
   - back up all of %s's Gmail and restore it into %s under the label %s
   - give %s the same role on %d shared drives
-  - transfer %d secondary calendars
+  - transfer %d secondary calendars`,
+			o.Source, o.Target, o.LabelPrefix, o.Target, len(sdRows), ownedCals)
+		owned, shared := 0, 0
+		if o.native() {
+			what += fmt.Sprintf(`
+  - ask Google to transfer ownership of every My Drive file of %s to %s
+    (Google's own data transfer; cannot be undone in bulk; the files are not listed first,
+    Google chooses the folder they land in, and files of other owners shared with the
+    source are not touched)`, o.Source, o.Target)
+		} else {
+			// Drive is listed before asking, to say exactly what will be touched.
+			rows, err := drive.TransferPreview(ctx, o.Source, o.Target)
+			if err != nil {
+				return err
+			}
+			if err := writeCSV(rp("drive-preview.csv"), driveHeader, rows); err != nil {
+				return err
+			}
+			for _, r := range rows {
+				if r[5] == "owner" {
+					owned++
+				} else {
+					shared++
+				}
+			}
+			what += fmt.Sprintf(`
   - transfer ownership of %d Drive files and folders to %s, into the folder %q
-    (cannot be undone in bulk)`,
-			o.Source, o.Target, o.LabelPrefix, o.Target, len(sdRows), ownedCals, owned, o.Target, o.FolderName)
+    (cannot be undone in bulk)`, owned, o.Target, o.FolderName)
+		}
 		switch {
+		case o.native():
 		case o.SkipShared:
 			what += fmt.Sprintf("\n  - the %d files of other owners shared with the source are left untouched (--skip-shared)", shared)
 		case shared > 0:
 			what += fmt.Sprintf("\n  - give %s access to %d files of OTHER owners that were shared with the source,\n    acting on behalf of those owners (avoid with --skip-shared)", o.Target, shared)
 		}
-		if o.RetainRole != "writer" {
+		if o.RetainRole != "writer" && !o.native() {
 			what += "\n  - remove the source's access to the transferred files (keep it with --retain-role writer)"
 		}
 		if o.CopyGroups {
@@ -306,6 +392,7 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		return errors.New("cancelled")
 	}
 	failures := 0
+	pendingTransfer := ""
 
 	// 3. Gmail backup, including new mail
 	fmt.Println("\n[3] Backing up the Gmail of", o.Source)
@@ -356,22 +443,36 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 	fmt.Printf("  %d calendars, %d errors\n", len(crow), f)
 
 	// 7. My Drive
-	fmt.Println("\n[7] Transferring My Drive files")
-	drow, f, err := drive.Transfer(ctx, o.Source, o.Target, driveTransferOpts{
-		FolderName: o.FolderName,
-		SkipShared: o.SkipShared,
-		RetainRole: o.RetainRole,
-	})
-	failures += f
-	if len(drow) > 0 {
-		if werr := writeCSV(rp("drive-result.csv"), driveResultHeader, drow); werr != nil && err == nil {
-			err = werr
+	if o.native() {
+		fmt.Println("\n[7] Transferring My Drive with Google's data transfer")
+		st, err := dt.RunDrive(ctx, driveApp, src, tgt, rp("drive-transfer.json"))
+		switch {
+		case errors.Is(err, errTransferPending):
+			pendingTransfer = st.ID
+			fmt.Printf("  still running after %s (last status: %s); it continues at Google\n", transferPollMax, orUnknown(st.Status))
+		case err != nil:
+			return fmt.Errorf("Drive transfer: %w", err)
+		default:
+			fmt.Printf("  transfer %s completed\n", st.ID)
 		}
+	} else {
+		fmt.Println("\n[7] Transferring My Drive files")
+		drow, f, err := drive.Transfer(ctx, o.Source, o.Target, driveTransferOpts{
+			FolderName: o.FolderName,
+			SkipShared: o.SkipShared,
+			RetainRole: o.RetainRole,
+		})
+		failures += f
+		if len(drow) > 0 {
+			if werr := writeCSV(rp("drive-result.csv"), driveResultHeader, drow); werr != nil && err == nil {
+				err = werr
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("Drive transfer: %w", err)
+		}
+		fmt.Printf("  %d items, %d errors\n", len(drow), f)
 	}
-	if err != nil {
-		return fmt.Errorf("Drive transfer: %w", err)
-	}
-	fmt.Printf("  %d items, %d errors\n", len(drow), f)
 
 	// 8. Groups (opt-in)
 	if o.CopyGroups {
@@ -395,13 +496,52 @@ func runOffboard(ctx context.Context, c *Client, cfg *Config, o offboardOpts) er
 		}
 	}
 
+	// 10. The source account. Nothing is closed after a run that left something behind.
+	action := o.Account
+	switch {
+	case action == accountKeep:
+	case failures > 0 || pendingTransfer != "":
+		why := "some items failed"
+		if pendingTransfer != "" {
+			why = "the Drive data transfer has not finished"
+		}
+		fmt.Printf("\n[10] The source account is left as it is: %s.\n     Run the same command again once that is solved to suspend or delete it.\n", why)
+		action = accountKeep
+	case action == accountAsk && !granted[scopeUserWrite]:
+		fmt.Printf("\n[10] The source account is left as it is. To suspend or delete it from here, authorize the\n     optional scope admin.directory.user and run again with --account suspend or --account delete:\n\n  %s\n", delegationURL(cfg.SAClientID, cfg.AdminEmail))
+		action = accountKeep
+	case action == accountAsk:
+		action = askAccountAction(o.Source, o.Target)
+	}
+	if action == accountSuspend || action == accountDelete {
+		fmt.Printf("\n[10] Source account: %s\n", action)
+		rows, f := closeAccount(ctx, c, auth, cfg, action, src, o.Target)
+		failures += f
+		if err := writeCSV(rp("account-result.csv"), accountResultHeader, rows); err != nil {
+			return err
+		}
+		if f > 0 && rows[0][2] != "done" {
+			action = accountKeep
+		}
+	}
+
 	fmt.Println("\nOffboarding run finished.")
 	fmt.Println("Reports:", report)
 	fmt.Println("Review the reports for errors, and check Gmail and the future events by hand.")
 	if !o.CopyGroups && len(groupRows) > 0 {
 		fmt.Printf("Groups were only reported (%d in groups.csv); use --copy-groups to add the target to them.\n", len(groupRows))
 	}
-	fmt.Println("The source account was NOT deleted or suspended, and its licenses are still assigned.")
+	switch action {
+	case accountSuspend:
+		fmt.Println("The source account was suspended. Its data is still there and its licenses are still assigned.")
+	case accountDelete:
+		fmt.Println("The source account was deleted and its licenses were released. It can be restored for 20 days.")
+	default:
+		fmt.Println("The source account was NOT deleted or suspended, and its licenses are still assigned.")
+	}
+	if pendingTransfer != "" {
+		fmt.Printf("The Drive data transfer %s has NOT finished yet. Run the same command again to keep waiting for it;\nit will not start a second transfer. Do not delete the source account before it completes.\n", pendingTransfer)
+	}
 	if failures > 0 {
 		return errPartial
 	}
